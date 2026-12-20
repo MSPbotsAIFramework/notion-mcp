@@ -31,7 +31,7 @@ logger = logging.getLogger("notion_mcp.tools")
 
 ClientFactory = Callable[[], NotionClient | None]
 
-READ_ONLY = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=True)
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 WRITES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 WRITES_IDEMPOTENT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 
@@ -104,7 +104,7 @@ def _ms(started: float) -> int:
 
 
 def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
-    @mcp.tool(annotations=READ_ONLY)
+    @mcp.tool(meta={"category": "search", "tags": ["notion"]}, annotations=READ_ONLY)
     async def notion_search(
         query: Annotated[str, Field(description="Free-text query matched against page and database titles.", min_length=1)],
         filter_object_type: Annotated[Literal["page", "database"] | None, Field(description="Restrict to pages or databases; omit for both.")] = None,
@@ -124,7 +124,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
 
         return await run_tool("notion_search", client_factory, action)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @mcp.tool(meta={"category": "page", "tags": ["notion"]}, annotations=READ_ONLY)
     async def notion_get_page(page_id: PageId) -> str:
         """Get one page: id, parent, archived flag, url, and its properties."""
 
@@ -133,7 +133,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
 
         return await run_tool("notion_get_page", client_factory, action)
 
-    @mcp.tool(annotations=WRITES)
+    @mcp.tool(meta={"category": "page", "tags": ["notion"]}, annotations=WRITES)
     async def notion_create_page(
         parent_page_id: Annotated[str | None, Field(description="Create under this page. Exactly one of parent_page_id/parent_database_id is required.")] = None,
         parent_database_id: Annotated[str | None, Field(description="Create as a row in this database. Exactly one of parent_page_id/parent_database_id is required.")] = None,
@@ -158,7 +158,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
 
         return await run_tool("notion_create_page", client_factory, action)
 
-    @mcp.tool(annotations=WRITES_IDEMPOTENT)
+    @mcp.tool(meta={"category": "page", "tags": ["notion"]}, annotations=WRITES_IDEMPOTENT)
     async def notion_update_page(
         page_id: PageId,
         properties: Properties = None,
@@ -188,7 +188,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
 
         return await run_tool("notion_update_page", client_factory, action)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @mcp.tool(meta={"category": "database", "tags": ["notion"]}, annotations=READ_ONLY)
     async def notion_get_database(database_id: DatabaseId) -> str:
         """Get a database's id, title, url and property schema (name, type, options)."""
 
@@ -197,7 +197,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
 
         return await run_tool("notion_get_database", client_factory, action)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @mcp.tool(meta={"category": "database", "tags": ["notion"]}, annotations=READ_ONLY)
     async def notion_query_database(
         database_id: DatabaseId,
         filter: Annotated[dict[str, Any] | None, Field(description="Notion filter object, passed through as-is; omit to return every row.")] = None,
@@ -220,7 +220,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
 
         return await run_tool("notion_query_database", client_factory, action)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @mcp.tool(meta={"category": "children", "tags": ["notion"]}, annotations=READ_ONLY)
     async def notion_list_block_children(block_id: BlockId, cursor: Cursor = None, limit: Limit = None) -> str:
         """List a page's or block's direct children (paragraphs, headings, lists, ...)."""
 
@@ -233,7 +233,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
 
         return await run_tool("notion_list_block_children", client_factory, action)
 
-    @mcp.tool(annotations=WRITES)
+    @mcp.tool(meta={"category": "children", "tags": ["notion"]}, annotations=WRITES)
     async def notion_append_block_children(
         block_id: BlockId,
         children: Annotated[
@@ -256,7 +256,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
 
         return await run_tool("notion_append_block_children", client_factory, action)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @mcp.tool(meta={"category": "users", "tags": ["notion"]}, annotations=READ_ONLY)
     async def notion_list_users(cursor: Cursor = None, limit: Limit = None) -> str:
         """List the workspace's users (id, name, person/bot type).
 
@@ -271,3 +271,25 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
             return _paged([shapes.collapse_user(u) for u in payload.get("results", [])], payload)
 
         return await run_tool("notion_list_users", client_factory, action)
+
+    @mcp.tool(meta={"category": "users", "tags": ["notion"]}, annotations=READ_ONLY)
+    async def notion_get_user(user_id: str) -> str:
+        """Retrieve one Notion user by UUID using the existing list projection."""
+
+        async def action(client: NotionClient) -> dict:
+            from uuid import UUID
+
+            return shapes.collapse_user(await client.get_user(str(UUID(user_id))))
+
+        return await run_tool("notion_get_user", client_factory, action)
+
+    @mcp.tool(meta={"category": "blocks", "tags": ["notion"]}, annotations=READ_ONLY)
+    async def notion_get_block(block_id: str) -> str:
+        """Retrieve one Notion block by UUID using the existing list projection."""
+
+        async def action(client: NotionClient) -> dict:
+            from uuid import UUID
+
+            return shapes.collapse_block(await client.get_block(str(UUID(block_id))))
+
+        return await run_tool("notion_get_block", client_factory, action)

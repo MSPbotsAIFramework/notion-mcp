@@ -166,6 +166,12 @@ class NotionClient:
     async def append_block_children(self, block_id: str, body: dict[str, Any]) -> dict[str, Any]:
         return await self._request("PATCH", f"blocks/{block_id}/children", body=body)
 
+    async def get_user(self, uid: str) -> dict[str, Any]:
+        return await self._request("GET", f"users/{uid}")
+
+    async def get_block(self, uid: str) -> dict[str, Any]:
+        return await self._request("GET", f"blocks/{uid}")
+
     async def list_users(self, params: dict[str, Any]) -> dict[str, Any]:
         return await self._request("GET", "users", params=params)
 
