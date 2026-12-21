@@ -41,6 +41,7 @@ EXPECTED_TOOLS: dict[str, set[str]] = {
     "notion_get_database": {"database_id"},
     "notion_query_database": {"database_id"},
     "notion_list_block_children": {"block_id"},
+    "notion_get_block": {"parent_id", "block_id"},
     "notion_append_block_children": {"block_id", "children"},
     "notion_get_user": {"user_id"},
     "notion_list_users": set(),
@@ -51,6 +52,7 @@ READ_TOOLS = {
     "notion_get_database",
     "notion_query_database",
     "notion_list_block_children",
+    "notion_get_block",
     "notion_get_user",
     "notion_list_users",
 }
@@ -115,7 +117,7 @@ def tools():
 
 def test_tools_list_snapshot_ten_tools_with_hints(tools):
     assert set(tools) == set(EXPECTED_TOOLS)
-    assert len(tools) == 10
+    assert len(tools) == 11
     for name in sorted(EXPECTED_TOOLS):
         description = (tools[name].description or "").strip()
         assert description, f"{name} has no description"
@@ -435,3 +437,54 @@ async def test_get_user_shape(monkeypatch):
     assert error["error"]["code"] == "invalid_argument"
     mismatch = Recorder({f"GET users/{uid}": {"id": "other"}})
     assert "error" in await _call(monkeypatch, mismatch, "notion_get_user", {"user_id":uid})
+
+
+@pytest.mark.parametrize("fault", [
+    "", "parent", "kind", "id", "archived", "trash", "bool", "secret", "missing", "duplicate", "overflow",
+    "mismatch", "headers", "parent_type", "other_parent", "invalid",
+])
+async def test_block_metadata(monkeypatch, fault):
+    page = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    uid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    row = dict(id=uid, object="block", type="paragraph", paragraph={"text": "hidden"},
+               has_children=False, parent={"type": "page_id", "page_id": page})
+    rows, detail = [row], row.copy()
+    if fault == "parent":
+        rows = [dict(row, parent={"type": "page_id", "page_id": uid})]
+    if fault == "kind":
+        detail["type"] = "hidden"
+    if fault == "id":
+        detail["id"] = page
+    if fault == "archived":
+        detail["archived"] = True
+    if fault == "trash":
+        detail["in_trash"] = True
+    if fault == "bool":
+        detail["has_children"] = 0
+    if fault == "secret":
+        detail = lambda _: httpx.Response(403, json={"message": "hidden"})
+    if fault == "missing":
+        rows = []
+    if fault == "duplicate":
+        rows = [row, row]
+    if fault == "overflow":
+        rows = [row, {}, {}]
+    if fault == "mismatch":
+        detail["has_children"] = True
+    if fault == "headers":
+        detail["parent"] = dict(row["parent"], block_id=uid)
+    if fault == "parent_type":
+        detail["parent"] = {"type": "block_id", "block_id": page}
+    if fault == "other_parent":
+        detail["parent"] = {"type": "page_id", "page_id": uid}
+    rec = Recorder({f"blocks/{page}/children": {"object": "list", "results": rows}, f"blocks/{uid}": detail})
+    result = await _call(monkeypatch, rec, "notion_get_block",
+                         dict(parent_id=page, block_id=uid if fault != "invalid" else "../hidden", cursor="cursor", limit=2))
+    assert "hidden" not in str(result)
+    if not fault:
+        assert result == dict(id=uid, type="paragraph", has_children=False)
+        assert rec.requests[0].url.params["start_cursor"] == "cursor"
+    else:
+        assert "error" in result
+    if fault in ("missing", "parent", "duplicate", "overflow", "invalid"):
+        assert not rec.calls(f"blocks/{uid}")

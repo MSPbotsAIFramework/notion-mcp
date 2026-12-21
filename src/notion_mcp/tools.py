@@ -52,6 +52,7 @@ Limit = Annotated[
 PageId = Annotated[str, Field(description="Notion page id.", min_length=1)]
 DatabaseId = Annotated[str, Field(description="Notion database id.", min_length=1)]
 BlockId = Annotated[str, Field(description="Notion block or page id (a page id is also a valid block id).", min_length=1)]
+BLOCK_KINDS = frozenset("paragraph heading_1 heading_2 heading_3 bulleted_list_item numbered_list_item to_do toggle code quote divider callout table table_row column column_list child_page child_database".split())
 Properties = Annotated[
     dict[str, Any] | None,
     Field(description="Flat column -> value map matching the target database (see notion_get_database), or {'title': <text>} for a page under a page."),
@@ -286,3 +287,55 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
             return shapes.collapse_user(row)
 
         return await run_tool("notion_get_user", client_factory, action)
+
+    @mcp.tool(meta={"category": "children", "tags": ["notion"]}, annotations=READ_ONLY)
+    async def notion_get_block(
+        parent_id: str, block_id: str, cursor: Cursor = None, limit: Limit = None,
+    ) -> str:
+        """Get block type and child status only when visible on the specified parent page."""
+        from uuid import UUID
+
+        async def action(client: NotionClient) -> dict:
+            try:
+                parent, uid = str(UUID(parent_id)), str(UUID(block_id))
+            except ValueError:
+                raise ValueError("Expected valid parent and block IDs") from None
+            size = _page_size(limit)
+            params = {"page_size": size}
+            if cursor:
+                params["start_cursor"] = cursor
+
+            def require(condition):
+                if not condition:
+                    raise NotionError(404, "No matching visible block")
+
+            def metadata(row):
+                require(isinstance(row, dict) and row.get("object") == "block" and row.get("id") == uid)
+                owner = row.get("parent")
+                require(isinstance(owner, dict))
+                key = owner.get("type")
+                require(key in ("page_id", "block_id") and owner == {"type": key, key: parent})
+                require(row.get("archived", False) is False and row.get("in_trash", False) is False)
+                kind = row.get("type")
+                require(isinstance(kind, str) and kind in BLOCK_KINDS)
+                require(type(row.get("has_children")) is bool)
+                return key, {"id": uid, "type": kind, "has_children": row["has_children"]}
+
+            try:
+                require(parent != uid)
+                result = await client.list_block_children(parent, params)
+                require(isinstance(result, dict) and result.get("object") == "list")
+                rows = result.get("results")
+                require(isinstance(rows, list) and 0 < len(rows) <= size)
+                require(all(isinstance(row, dict) for row in rows))
+                hits = [row for row in rows if row.get("id") == uid]
+                require(len(hits) == 1)
+                expected = metadata(hits[0])
+                require(metadata(await client.get_block(uid)) == expected)
+                return expected[1]
+            except NotionError as exc:
+                raise NotionError(exc.status_code, "Block metadata unavailable") from None
+            except Exception:
+                raise NotionError(502, "Block metadata unavailable") from None
+
+        return await run_tool("notion_get_block", client_factory, action)

@@ -100,7 +100,7 @@ Missing header → `401`, body `{"error": "missing_header", "required": ["X-Noti
 | `notion_list_block_children` | Read a page's or block's content (paragraphs, headings, lists, ...) | read-only |
 | `notion_append_block_children` | Append content to a page or block (common text block types only) | write |
 | `notion_get_user` | Get one user by UUID with the same fields as its list | read-only |
-| `notion_get_block` | Get one block by UUID with the same fields as its list | read-only |
+| `notion_get_block` | Get type and child status for one matching block on an existing parent page, without block contents | read-only |
 | `notion_list_users` | List workspace users (for resolving a "person" property's id to a name) | read-only |
 
 Scope (v1): pages, database rows (not schema edits), the common text block types (paragraph,
