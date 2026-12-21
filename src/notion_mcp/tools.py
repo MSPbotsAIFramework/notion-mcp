@@ -279,17 +279,10 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
         async def action(client: NotionClient) -> dict:
             from uuid import UUID
 
-            return shapes.collapse_user(await client.get_user(str(UUID(user_id))))
+            uid = str(UUID(user_id))
+            row = await client.get_user(uid)
+            if not isinstance(row, dict) or row.get("id") != uid:
+                raise ValueError("Unexpected user")
+            return shapes.collapse_user(row)
 
         return await run_tool("notion_get_user", client_factory, action)
-
-    @mcp.tool(meta={"category": "blocks", "tags": ["notion"]}, annotations=READ_ONLY)
-    async def notion_get_block(block_id: str) -> str:
-        """Retrieve one Notion block by UUID using the existing list projection."""
-
-        async def action(client: NotionClient) -> dict:
-            from uuid import UUID
-
-            return shapes.collapse_block(await client.get_block(str(UUID(block_id))))
-
-        return await run_tool("notion_get_block", client_factory, action)

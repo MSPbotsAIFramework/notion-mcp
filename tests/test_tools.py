@@ -43,7 +43,6 @@ EXPECTED_TOOLS: dict[str, set[str]] = {
     "notion_list_block_children": {"block_id"},
     "notion_append_block_children": {"block_id", "children"},
     "notion_get_user": {"user_id"},
-    "notion_get_block": {"block_id"},
     "notion_list_users": set(),
 }
 READ_TOOLS = {
@@ -53,7 +52,6 @@ READ_TOOLS = {
     "notion_query_database",
     "notion_list_block_children",
     "notion_get_user",
-    "notion_get_block",
     "notion_list_users",
 }
 
@@ -115,9 +113,9 @@ def tools():
     return {t.name: t for t in asyncio.run(create_mcp_server().list_tools())}
 
 
-def test_tools_list_snapshot_eleven_tools_with_hints(tools):
+def test_tools_list_snapshot_ten_tools_with_hints(tools):
     assert set(tools) == set(EXPECTED_TOOLS)
-    assert len(tools) == 11
+    assert len(tools) == 10
     for name in sorted(EXPECTED_TOOLS):
         description = (tools[name].description or "").strip()
         assert description, f"{name} has no description"
@@ -435,12 +433,5 @@ async def test_get_user_shape(monkeypatch):
     assert data["id"] == uid and "private" not in data
     error = await _call(monkeypatch, rec, "notion_get_user", {"user_id": "../"})
     assert error["error"]["code"] == "invalid_argument"
-
-
-async def test_get_block_shape(monkeypatch):
-    uid = "00000000-1111-2222-3333-444444444444"
-    rec = Recorder({f"GET blocks/{uid}": {"id": uid, "private": "omit"}})
-    data = await _call(monkeypatch, rec, "notion_get_block", {"block_id": uid})
-    assert data["id"] == uid and "private" not in data
-    error = await _call(monkeypatch, rec, "notion_get_block", {"block_id": "../"})
-    assert error["error"]["code"] == "invalid_argument"
+    mismatch = Recorder({f"GET users/{uid}": {"id": "other"}})
+    assert "error" in await _call(monkeypatch, mismatch, "notion_get_user", {"user_id":uid})
