@@ -178,12 +178,18 @@ class NotionClient:
     # ---- transport ----------------------------------------------------------
 
     async def _request(
-        self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        extra_headers: dict[str, str] | None = None,
+        retry_unsafe: bool = True,
     ) -> dict[str, Any]:
         http = self._http or _get_shared_http_client()
         url = f"{self.base_url}/{path}"
         query = {k: v for k, v in (params or {}).items() if v is not None}
-        headers = self._headers()
+        headers = {**self._headers(), **(extra_headers or {})}
         started = time.monotonic()
         attempt = 0
         while True:
@@ -206,6 +212,8 @@ class NotionClient:
             )
 
             retryable = status in (429, 529) or status >= 500 or status == 0
+            if not retry_unsafe and method != "GET":  # generated writes: only a 429/529 (nothing was processed) is retried
+                retryable = status in (429, 529)
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -251,3 +259,22 @@ def _to_error(resp: httpx.Response, path: str) -> NotionError:
     code = payload.get("code") if isinstance(payload.get("code"), str) else None
     text = f"{fallback}: {message}" if message else fallback
     return NotionError(resp.status_code, text, body_code=code)
+
+
+# Version the spec-generated tools are written against (the OpenAPI lists 2026-03-11 and 2026-12-01).
+GENERATED_NOTION_VERSION = "2026-12-01"
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools: spec paths (/v1/...) onto the client's base URL, body only, writes not retried."""
+
+    def __init__(self, client: NotionClient) -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any) -> Any:
+        if not path.startswith("/v1/"):
+            raise NotionError(400, "Invalid path")
+        hdrs = {"Notion-Version": GENERATED_NOTION_VERSION, **(headers or {})}
+        return await self._client._request(
+            method, path[len("/v1/"):], params=params, body=json_body, extra_headers=hdrs, retry_unsafe=False
+        )
