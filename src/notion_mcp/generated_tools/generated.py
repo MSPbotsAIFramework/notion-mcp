@@ -1,25 +1,30 @@
 """Registrar for spec-generated tools (see generated_ops.py).
 
-Every generated tool (reads included) is NOT registered at all unless the server
-passes a check_grant callable (the grant gate). All classes carry
-_meta.requiresExplicitGrant=true and refuse to run unless check_grant(tool_name) is True;
-write and high_risk tools additionally need confirm=true. Responses are trimmed.
+Every generated tool (reads included) is shipped switched off: it carries
+_meta.requiresExplicitGrant=true and is listed and run only for requests that ask for it
+(explicit.py). Without a check_grant callable none is registered at all.
+Write and high_risk tools additionally need confirm=true. Responses are trimmed.
 """
 import inspect
 import json
 from typing import Annotated, Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from . import explicit
 from .generated_ops import OPS
 from . import generated_ops as _gops
 
 # optional vendor-wide extra parameter on every tool, e.g. {"name": "organization_id", "kwarg": "organization_id", "desc": "..."};
 # passed to client.request(<kwarg>=value) when set.
 EXTRA_PARAM = getattr(_gops, "EXTRA_PARAM", None)
+
+# Classes that are registered at all. The header that opens gated tools can be set by any caller (explicit.py), so it is
+# no protection for tools that change data or return secrets: those stay out until something stronger decides (T-725).
+SERVED = ("read",)
 
 MAX_CHARS = 24000
 MAX_ITEMS = 50
@@ -103,6 +108,7 @@ def _ptype(p):
 def _build_fn(op, client_factory, check_grant, guard=None):
     gated = True  # every generated tool is off by default (lead supplement 2026-12-22 11:45), reads included
     confirm_needed = op["cls"] in ("write", "high_risk")
+    is_write = confirm_needed or op["method"] != "GET"  # writes (incl. GET-typed writes) are never marked retryable
     sig = []
     for p in op["params"]:
         desc = p["desc"] or p["wire"]
@@ -152,7 +158,13 @@ def _build_fn(op, client_factory, check_grant, guard=None):
                 v = int(v)
             if p["loc"] == "path":
                 s = str(v)
-                if s in ("", ".", "..") or ("/" in s and not p.get("slash")) or (p.get("slash") and ".." in s.split("/")):
+                if p.get("ns"):  # "ID or URL-encoded path": 'group/project' and pre-encoded 'group%2Fproject' are both sent encoded exactly once
+                    s = unquote(s) if "%" in s else s
+                    if any(seg in ("", ".", "..") for seg in s.split("/")):
+                        return error_envelope("invalid_argument", f"Invalid value for {p['wire']}")
+                    path = path.replace("{" + p["wire"] + "}", quote(s, safe=""))
+                    continue
+                if s in ("", ".", "..") or ("/" in s and not p.get("slash")) or (p.get("slash") and any(seg in (".", "..") for seg in s.split("/"))):
                     return error_envelope("invalid_argument", f"Invalid value for {p['wire']}")
                 path = path.replace("{" + p["wire"] + "}", quote(s, safe="/" if p.get("slash") else ""))
             elif p["loc"] == "header":
@@ -160,8 +172,10 @@ def _build_fn(op, client_factory, check_grant, guard=None):
             else:
                 if isinstance(v, bool):
                     v = "true" if v else "false"
-                elif isinstance(v, list) and p.get("csv"):
-                    v = ",".join(str(x) for x in v)
+                elif isinstance(v, list):
+                    v = ["true" if x is True else "false" if x is False else x for x in v]  # array of boolean -> true/false, not True/False
+                    if p.get("csv"):
+                        v = ",".join(str(x) for x in v)
                 if isinstance(v, dict):
                     _deep(p["wire"], v, query)
                     continue
@@ -174,6 +188,8 @@ def _build_fn(op, client_factory, check_grant, guard=None):
             kwargs[EXTRA_PARAM["kwarg"]] = kw[EXTRA_PARAM["name"]]
         if op.get("scopes"):
             kwargs["scopes"] = op["scopes"]
+        if confirm_needed and op["method"] == "GET":  # GET-typed operation that changes state: client must not retry it
+            kwargs["side_effect"] = True
         if guard is not None and op.get("g"):
             kwargs["op"] = op
             kwargs["args"] = dict(kw)
@@ -191,19 +207,19 @@ def _build_fn(op, client_factory, check_grant, guard=None):
         try:
             data = await client.request(op["method"], path, **kwargs)
         except httpx.HTTPError:
-            return error_envelope("upstream_error", "Network error calling the vendor API.", True)
+            return error_envelope("upstream_error", "Network error calling the vendor API.", not is_write)
         except Exception as exc:  # vendor client errors carry status_code
             st = getattr(exc, "status_code", None)
-            if st is None:
-                raise
+            if st is None:  # network error / timeout / any client failure without an HTTP status: envelope, never a bare ToolError
+                return error_envelope("upstream_error", "Network error calling the vendor API." + (" Could not confirm the change. Verify before retrying." if is_write else ""), not is_write)
             code = {400: "invalid_argument", 401: "unauthorized", 403: "unauthorized", 404: "not_found",
                     409: "conflict", 422: "invalid_argument", 429: "rate_limited"}.get(st, "upstream_error")
             if getattr(exc, "_code", None) and callable(getattr(exc, "to_envelope", None)):
                 return exc.to_envelope()  # vendor error with an explicit, actionable code (e.g. delegation not configured)
             msg = str(exc)
-            if op["method"] != "GET":
+            if is_write:
                 msg = "Could not confirm the change. Verify before retrying."
-            return error_envelope(code, msg, op["method"] == "GET" and (st == 429 or st >= 500), st)
+            return error_envelope(code, msg, (not is_write) and (st in (0, 429) or st >= 500), st)
         if data is None:
             return json.dumps({"ok": True})
         return render(data)
@@ -224,9 +240,11 @@ def _add_tool(mcp, fn, **kw):
         mcp.add_tool(Tool.from_function(fn, **kw))
 
 
-def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None):
+def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, served=SERVED):
     for op in OPS:
         if op["name"] in existing:
+            continue
+        if op["cls"] not in served:
             continue
         if check_grant is None:
             continue  # all generated tools (reads too) are only registered behind the grant gate
@@ -234,9 +252,8 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None):
             continue  # guarded ops are never exposed without their guardrail hook (fail closed)
         gated = True
         meta = {"category": "generated", "tags": ["generated", op["cls"]], "requiresExplicitGrant": gated}
-        note = {"read": " [needs explicit grant]", "restricted_read": " [restricted read: needs explicit grant]",
-                "write": " [write: needs explicit grant + confirm=true]",
-                "high_risk": " [high risk: needs explicit grant + confirm=true]"}[op["cls"]]
+        note = {"read": "", "restricted_read": " [sensitive data]", "write": " [write: needs confirm=true]",
+                "high_risk": " [high risk: needs confirm=true]"}[op["cls"]]
         _add_tool(
             mcp,
             _build_fn(op, client_factory, check_grant, guard),
@@ -245,3 +262,5 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None):
             annotations=_ann(op),
             meta=meta,
         )
+    if check_grant is not None:
+        explicit.install(mcp, [op["name"] for op in OPS if op["name"] not in existing and op["cls"] in served])
