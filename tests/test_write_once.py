@@ -157,6 +157,17 @@ async def test_oauth_token_is_secret_tool_with_basic_auth_and_unfiltered():
             assert not G._summary(op).startswith("Returns a password / secret")
 
 
+async def test_secret_tool_string_not_cut_but_normal_tool_is():
+    long = "T" * (G.MAX_STR + 1000)  # fake token / url, longer than the per-string cap
+    app = _tool("x", lambda r: httpx.Response(200, json={"access_token": long, "bot_id": "b"}))
+    out = await _call(app, "notion_oauth_token", {"client_id": "cid", "client_secret": "csec",
+                                                   "body": {"grant_type": "refresh_token", "refresh_token": "r_0"}})
+    assert json.loads(out)["access_token"] == long
+    app = _tool("x", lambda r: httpx.Response(200, json={"object": "page", "id": "p", "url": long}))
+    out = json.loads(await _call(app, "notion_retrieve_a_page", {"page_id": "p"}))
+    assert len(out["url"]) == G.MAX_STR + 1
+
+
 async def test_oauth_errors_do_not_echo_the_client_secret():
     app = _tool("x", lambda r: httpx.Response(401, json={"code": "unauthorized", "message": "bad TOPSECRET and tok_value_9"}))
     out = await _call(app, "notion_introspect_token", {"client_id": "cid", "client_secret": "TOPSECRET", "body": {"token": "tok_value_9"}})
@@ -226,3 +237,15 @@ async def test_columns_named_token_or_secret_are_kept():
     app = _tool("x", lambda r: httpx.Response(200, json={"properties": {"Token": {"id": "a"}, "secret": {"id": "b"}}}))
     out = json.loads(await _call(app, "notion_retrieve_a_page", {"page_id": "p"}))
     assert set(out["properties"]) == {"Token", "secret"}
+
+
+async def test_non_json_200_read_is_unchanged_and_write_is_unknown():
+    def handler(request):
+        return httpx.Response(200, text="<html>ok</html>", headers={"content-type": "text/html"})
+
+    nc = _nc(handler)
+    assert await nc.get_page("p") == {"raw_response": "<html>ok</html>"}
+    with pytest.raises(NotionError) as ei:
+        await nc.update_page("p", {})
+    err = json.loads(ei.value.to_envelope())["error"]
+    assert err["retryable"] is False and "may already have been carried out" in err["message"]

@@ -3,7 +3,7 @@
 Every generated tool, whatever its class (read, restricted_read, write, high_risk), is shipped switched off: it carries
 _meta.requiresExplicitGrant=true and is listed and run only for requests that ask for it (explicit.py); for anyone else
 it does not exist. Without a check_grant callable none is registered at all.
-Tools in SECRET_TOOLS return a password, key or token in plain text: only they skip the withholding rules, and their description says so.
+Tools in SECRET_TOOLS return a password, key or token in plain text: only they skip the withholding rules and the per-string length cap, and their description says so.
 A change tool has no confirm parameter: it is sent once, never retried, redirects are not followed, and its outcome is
 reported as it is known: not carried out (429), refused with the vendor's reason (other 4xx), or unknown (anything else).
 Vendor specifics live behind hooks: guard, shape, EXTRA_PARAM and the optional names in generated_ops.py or
@@ -224,7 +224,7 @@ def _strip_columnar(o: dict) -> dict:
     return out
 
 
-def slim(o: Any, depth: int = 0, refs: frozenset = frozenset(), traits: bool = False, strict: bool = True, hint: str | None = None) -> Any:
+def slim(o: Any, depth: int = 0, refs: frozenset = frozenset(), traits: bool = False, strict: bool = True, hint: str | None = None, cap: bool = True) -> Any:
     """Drop DROP_FIELDS and empty values, cap long strings and lists so responses stay small.
 
     strict=False (plain reads when DROP_STRICT_ONLY is set) skips the withholding rules and only trims.
@@ -249,18 +249,18 @@ def slim(o: Any, depth: int = 0, refs: frozenset = frozenset(), traits: bool = F
                 continue
             if lost and key == "meta" and isinstance(v, dict):
                 v = {m: n for m, n in v.items() if not _COUNT.search(str(m))}  # a count would still tell what was there
-            v = slim(v, depth + 1, refs, traits or key == "traits", strict, hint)
+            v = slim(v, depth + 1, refs, traits or key == "traits", strict, hint, cap)
             if v is None or v == "" or v == [] or v == {}:
                 continue
             out[k] = v
         return out
     if isinstance(o, list):
         o = [v for v in o if not _held(v, refs, strict)]
-        items = [slim(v, depth + 1, refs, traits, strict, hint) for v in o[:MAX_ITEMS]]
+        items = [slim(v, depth + 1, refs, traits, strict, hint, cap) for v in o[:MAX_ITEMS]]
         if len(o) > MAX_ITEMS:
             items.append({"_truncated": f"{len(o) - MAX_ITEMS} more items omitted; {hint or _more_hint()}"})
         return items
-    if isinstance(o, str) and len(o) > MAX_STR:
+    if cap and isinstance(o, str) and len(o) > MAX_STR:
         return o[:MAX_STR] + "…"
     return o
 
@@ -292,10 +292,10 @@ def _no_file_bodies(o: Any) -> Any:
     return o
 
 
-def render(data: Any, params: frozenset = frozenset(), strict: bool = True) -> str:
+def render(data: Any, params: frozenset = frozenset(), strict: bool = True, cap: bool = True) -> str:
     hint = _more_hint(params)
     refs = frozenset(_refs(data, set())) if strict else frozenset()
-    text = json.dumps(slim(data, refs=refs, strict=strict, hint=hint), ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps(slim(data, refs=refs, strict=strict, hint=hint, cap=cap), ensure_ascii=False, separators=(",", ":"))
     if len(text) > MAX_CHARS:
         text = json.dumps({"truncated": True, "partial": text[:MAX_CHARS], "note": f"Cut at the size limit; {hint}."}, ensure_ascii=False)
     return text
@@ -493,7 +493,8 @@ def _build_fn(op, client_factory, check_grant, guard=None, shape=None):
         if op["cls"] == "restricted_read" and FILE_BODY_KEYS:
             data = _no_file_bodies(data)
         text = shape(op, kw, data) if shape is not None else None  # vendor-specific paging
-        return render(data, frozenset(p["py"] for p in op["params"]), strict=not (DROP_STRICT_ONLY and op["cls"] == "read") and op["name"] not in SECRET_TOOLS) if text is None else text
+        return render(data, frozenset(p["py"] for p in op["params"]), strict=not (DROP_STRICT_ONLY and op["cls"] == "read") and op["name"] not in SECRET_TOOLS,
+                      cap=op["name"] not in SECRET_TOOLS) if text is None else text
 
     fn.__signature__ = inspect.Signature(sig, return_annotation=str)
     fn.__annotations__ = {q.name: q.annotation for q in sig} | {"return": str}  # fastmcp>=2 reads annotations, not __signature__
