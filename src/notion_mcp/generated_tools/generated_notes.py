@@ -91,7 +91,7 @@ def shape(op, kw, data) -> str | None:
     """Keep next_cursor usable: never drop records inside a page; say how to get a smaller page instead."""
     from .generated import MAX_CHARS, MAX_ITEMS as G_MAX_ITEMS, render  # late: generated imports this module
 
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or op["name"] in SECRET_TOOLS:
         return None
     md = data.get("markdown")
     if op["name"] == "notion_retrieve_page_markdown" and isinstance(md, str):
