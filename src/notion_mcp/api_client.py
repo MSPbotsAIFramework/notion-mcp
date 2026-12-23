@@ -14,6 +14,7 @@
 """Async client for the Notion REST API."""
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -105,16 +106,45 @@ def classify(status_code: int, body_code: str | None) -> tuple[str, bool]:
     return "upstream_error", True
 
 
+UNKNOWN_OUTCOME = ("Result unknown: the change may already have been carried out. "
+                   "Check in Notion first; do not run it again before that.")
+NOT_RUN = "Not carried out: Notion is rate limiting (HTTP 429). Nothing was changed. Wait a moment, then it can be sent again."
+
+
 class NotionError(Exception):
-    def __init__(self, status_code: int, message: str, body_code: str | None = None):
+    def __init__(self, status_code: int, message: str, body_code: str | None = None, write: bool = False):
         self.status_code = status_code
         self.message = message
         self.body_code = body_code
+        self.write = write
         super().__init__(f"Notion API error {status_code}: {message}")
 
     def to_envelope(self) -> str:
+        if self.write:
+            return self._write_envelope()
         code, retryable = classify(self.status_code, self.body_code)
         return error_envelope(code, self.message, retryable)
+
+    def _write_envelope(self) -> str:
+        """A change is sent once: 429 was not carried out, other 4xx were refused, anything else is unknown."""
+        st = self.status_code
+        code, _ = classify(st, self.body_code)
+        if st == 429:
+            return _with_status(error_envelope("rate_limited", NOT_RUN, True), st)
+        if 400 <= st < 500 and st != 408 and code != "upstream_error":
+            return _with_status(error_envelope(code, self.message, False), st)
+        return _with_status(error_envelope("upstream_error", UNKNOWN_OUTCOME, False), st)
+
+
+def _with_status(envelope: str, status: int) -> str:
+    if not status:
+        return envelope
+    try:
+        env = json.loads(envelope)
+        env["error"]["http_status"] = status
+        return json.dumps(env, ensure_ascii=False, separators=(",", ":"))
+    except (ValueError, KeyError, TypeError):
+        return envelope
 
 
 @dataclass(frozen=True)
@@ -149,10 +179,10 @@ class NotionClient:
         return await self._request("GET", f"pages/{page_id}")
 
     async def create_page(self, body: dict[str, Any]) -> dict[str, Any]:
-        return await self._request("POST", "pages", body=body)
+        return await self._request("POST", "pages", body=body, write=True)
 
     async def update_page(self, page_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        return await self._request("PATCH", f"pages/{page_id}", body=body)
+        return await self._request("PATCH", f"pages/{page_id}", body=body, write=True)
 
     async def get_database(self, database_id: str) -> dict[str, Any]:
         return await self._request("GET", f"databases/{database_id}")
@@ -164,7 +194,7 @@ class NotionClient:
         return await self._request("GET", f"blocks/{block_id}/children", params=params)
 
     async def append_block_children(self, block_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        return await self._request("PATCH", f"blocks/{block_id}/children", body=body)
+        return await self._request("PATCH", f"blocks/{block_id}/children", body=body, write=True)
 
     async def get_block(self, uid: str) -> dict[str, Any]:
         return await self._request("GET", f"blocks/{uid}")
@@ -178,12 +208,27 @@ class NotionClient:
     # ---- transport ----------------------------------------------------------
 
     async def _request(
-        self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        extra_headers: dict[str, str] | None = None,
+        retry_unsafe: bool = True,
+        write: bool = False,
+        files: Any = None,
+        form: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """write=True: a change is sent once (only 429/529 are retried), redirects are an unknown outcome, and an
+        empty or non-JSON answer is not taken as success."""
         http = self._http or _get_shared_http_client()
         url = f"{self.base_url}/{path}"
         query = {k: v for k, v in (params or {}).items() if v is not None}
-        headers = self._headers()
+        headers = {**self._headers(), **(extra_headers or {})}
+        if files is not None or form is not None:
+            headers.pop("Content-Type", None)  # httpx sets the multipart boundary
+        if write:
+            retry_unsafe = False
         started = time.monotonic()
         attempt = 0
         while True:
@@ -191,14 +236,17 @@ class NotionClient:
             resp: httpx.Response | None = None
             transport_error: NotionError | None = None
             try:
-                resp = await http.request(method, url, params=query, json=body, headers=headers)
+                if files is not None or form is not None:
+                    resp = await http.request(method, url, params=query, data=form, files=files, headers=headers, follow_redirects=False)
+                else:
+                    resp = await http.request(method, url, params=query, json=body, headers=headers, follow_redirects=False)
                 status = resp.status_code
             except httpx.TimeoutException:
                 status = 0
-                transport_error = NotionError(0, f"Timed out calling Notion ({method} {path})")
+                transport_error = NotionError(0, f"Timed out calling Notion ({method} {path})", write=write)
             except httpx.RequestError as e:
                 status = 0
-                transport_error = NotionError(0, f"Network error calling Notion ({method} {path}): {type(e).__name__}")
+                transport_error = NotionError(0, f"Network error calling Notion ({method} {path}): {type(e).__name__}", write=write)
 
             logger.info(
                 "notion_api method=%s path=%s status=%s ms=%d attempt=%d",
@@ -206,6 +254,10 @@ class NotionClient:
             )
 
             retryable = status in (429, 529) or status >= 500 or status == 0
+            if write:  # only a 429 (nothing was processed) is sent again
+                retryable = status == 429
+            elif not retry_unsafe and method != "GET":
+                retryable = status in (429, 529)
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -217,12 +269,18 @@ class NotionClient:
                 raise transport_error
             assert resp is not None
             if resp.status_code >= 400:
-                raise _to_error(resp, path)
+                raise _to_error(resp, path, write)
+            if write and resp.status_code >= 300:
+                raise NotionError(resp.status_code, f"Notion answered HTTP {resp.status_code} (not followed) for {path}", write=True)
             if not resp.content or not resp.content.strip():
+                if write:
+                    raise NotionError(502, f"Notion answered without content for {path}", write=True)
                 return {}
             try:
                 return resp.json()
             except ValueError:
+                if write:
+                    raise NotionError(502, f"Notion answered with a non-JSON body for {path}", write=True)
                 return {"raw_response": resp.text[:2000]}
 
 
@@ -237,17 +295,76 @@ def _retry_delay(resp: httpx.Response | None, attempt: int) -> float:
     return min(float(2**attempt), _MAX_BACKOFF_SECONDS)
 
 
-def _to_error(resp: httpx.Response, path: str) -> NotionError:
+def _to_error(resp: httpx.Response, path: str, write: bool = False) -> NotionError:
     """Notion errors: {"object": "error", "status": ..., "code": ..., "message": ...}."""
     fallback = f"Notion returned HTTP {resp.status_code} for {path}"
     try:
         payload = resp.json()
     except ValueError:
         text = resp.text.strip()
-        return NotionError(resp.status_code, f"{fallback}: {text[:300]}" if text else fallback)
+        return NotionError(resp.status_code, f"{fallback}: {text[:300]}" if text else fallback, write=write)
     if not isinstance(payload, dict):
-        return NotionError(resp.status_code, fallback)
+        return NotionError(resp.status_code, fallback, write=write)
     message = str(payload.get("message") or "").strip()
     code = payload.get("code") if isinstance(payload.get("code"), str) else None
     text = f"{fallback}: {message}" if message else fallback
-    return NotionError(resp.status_code, text, body_code=code)
+    return NotionError(resp.status_code, text, body_code=code, write=write)
+
+
+# Version the spec-generated tools are written against (the OpenAPI lists 2026-03-11 and 2026-12-01).
+GENERATED_NOTION_VERSION = "2026-12-01"
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools: spec paths (/v1/...) onto the client's base URL.
+
+    Changes (write=True) are sent once; reads may use POST for a query (read_only=True) and are retried like a GET.
+    """
+
+    def __init__(self, client: NotionClient) -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, write: bool = False,
+                      read_only: bool = False, multipart_body=None, op=None, args=None, **_unused: Any) -> Any:
+        if not path.startswith("/v1/"):
+            raise NotionError(400, "Invalid path")
+        hdrs = {"Notion-Version": GENERATED_NOTION_VERSION, **(headers or {})}
+        if op is not None and args is not None and path.startswith("/v1/oauth/"):
+            from .generated_tools.generated_notes import basic_header
+            hdrs.update(basic_header(args))
+        files = form = None
+        secrets = [hdrs["Authorization"].split(" ", 1)[-1]] if "Authorization" in hdrs and path.startswith("/v1/oauth/") else []
+        secrets += [str(v) for v in (args or {}).values() if isinstance(v, str) and v]
+        for key in ("token", "refresh_token", "code", "client_secret"):
+            for src in (json_body, (args or {}).get("body")):
+                if isinstance(src, dict) and isinstance(src.get(key), str) and src[key]:
+                    secrets.append(src[key])
+        if multipart_body is not None:
+            files, form = _multipart(multipart_body)
+        try:
+            return await self._client._request(
+                method, path[len("/v1/"):], params=params, body=json_body, extra_headers=hdrs,
+                retry_unsafe=read_only, write=write, files=files, form=form,
+            )
+        except NotionError as e:
+            if path.startswith("/v1/oauth/"):  # never echo a credential the caller sent
+                for sec in sorted(set(secrets), key=len, reverse=True):
+                    if len(sec) >= 4:
+                        e.message = e.message.replace(sec, "[redacted]")
+                e.args = (f"Notion API error {e.status_code}: {e.message}",)
+            raise
+
+
+def _multipart(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    import base64
+    import binascii
+
+    f = body.get("file")
+    if not isinstance(f, dict) or not isinstance(f.get("content_base64"), str):
+        raise NotionError(400, 'file must be {"filename": ..., "content_type": ..., "content_base64": ...}')
+    try:
+        raw = base64.b64decode(f["content_base64"], validate=True)
+    except (binascii.Error, ValueError):
+        raise NotionError(400, "file.content_base64 is not valid base64") from None
+    files = {"file": (str(f.get("filename") or "file"), raw, str(f.get("content_type") or "application/octet-stream"))}
+    return files, {k: str(v) for k, v in body.items() if k != "file" and v is not None}

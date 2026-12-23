@@ -111,7 +111,7 @@ class GatewayCredentialsMiddleware:
             request_id_var.reset(rid_token)
 
 
-def create_mcp_server(settings: Settings | None = None) -> FastMCP:
+def create_mcp_server(settings: Settings | None = None, check_grant=None) -> FastMCP:
     """Build the FastMCP server and register every tool."""
     mcp = EnvelopeFastMCP(
         name="notion-mcp",
@@ -128,4 +128,16 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
 
     tools.register(mcp, client_factory)
 
+    from .api_client import GeneratedClient
+    from .generated_tools import generated
+
+    def generated_factory():
+        client = client_factory()
+        return None if client is None else GeneratedClient(client)
+
+    from .generated_tools import generated_notes
+
+    generated.register(mcp, generated_factory, check_grant=check_grant, guard=generated_notes.oauth_guard, shape=generated_notes.shape)
+
     return mcp
+
