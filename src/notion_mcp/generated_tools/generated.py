@@ -96,8 +96,8 @@ UNKNOWN = ("Result unknown: the change may already have been carried out. "
 NOT_RUN = "Not carried out: the vendor is rate limiting (HTTP 429). Nothing was changed. Wait a moment, then it can be sent again."
 
 MAX_CHARS = 24000
-MAX_ITEMS = 50
-MAX_STR = 600
+MAX_ITEMS = int(_hook("MAX_ITEMS", 50))
+MAX_STR = int(_hook("MAX_STR", 600))
 _PY = {"string": str, "integer": int, "number": float, "boolean": bool, "object": dict[str, Any]}
 
 

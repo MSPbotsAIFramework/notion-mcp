@@ -254,7 +254,9 @@ class NotionClient:
             )
 
             retryable = status in (429, 529) or status >= 500 or status == 0
-            if not retry_unsafe and method != "GET":  # generated writes: only a 429/529 (nothing was processed) is retried
+            if write:  # only a 429 (nothing was processed) is sent again
+                retryable = status == 429
+            elif not retry_unsafe and method != "GET":
                 retryable = status in (429, 529)
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
@@ -331,12 +333,25 @@ class GeneratedClient:
             from .generated_tools.generated_notes import basic_header
             hdrs.update(basic_header(args))
         files = form = None
+        secrets = [str(v) for v in (args or {}).values() if isinstance(v, str) and v]
+        for key in ("token", "refresh_token", "code", "client_secret"):
+            for src in (json_body, (args or {}).get("body")):
+                if isinstance(src, dict) and isinstance(src.get(key), str) and src[key]:
+                    secrets.append(src[key])
         if multipart_body is not None:
             files, form = _multipart(multipart_body)
-        return await self._client._request(
-            method, path[len("/v1/"):], params=params, body=json_body, extra_headers=hdrs,
-            retry_unsafe=read_only, write=write, files=files, form=form,
-        )
+        try:
+            return await self._client._request(
+                method, path[len("/v1/"):], params=params, body=json_body, extra_headers=hdrs,
+                retry_unsafe=read_only, write=write, files=files, form=form,
+            )
+        except NotionError as e:
+            if path.startswith("/v1/oauth/"):  # never echo a credential the caller sent
+                for sec in sorted(set(secrets), key=len, reverse=True):
+                    if len(sec) >= 4:
+                        e.message = e.message.replace(sec, "[redacted]")
+                e.args = (f"Notion API error {e.status_code}: {e.message}",)
+            raise
 
 
 def _multipart(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:

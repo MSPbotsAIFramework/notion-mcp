@@ -5,6 +5,9 @@ from typing import Any
 
 # No live account has run any generated tool.
 UNTESTED = True
+MAX_ITEMS = 100
+MAX_STR = 4000
+DROP_FIELDS = ("access_token", "refresh_token", "client_secret", "token", "secret")
 SECRET_TOOLS = frozenset(("notion_oauth_token",))
 ACK_ID = frozenset((
     "notion_post_page", "notion_create_database", "notion_create_data_source", "notion_create_a_comment",
@@ -14,7 +17,7 @@ ACK_KEY = "id"
 ADDITIVE = frozenset(("notion_patch_block_children", "notion_create_view_query", "notion_oauth_token"))
 NOT_IDEMPOTENT = frozenset(("notion_patch_block_children", "notion_update_page_markdown", "notion_oauth_token",
                             "notion_agent_batch", "notion_update_agent_credit_limit"))
-OVERWRITES = frozenset(("notion_move_page", "notion_update_page_markdown", "notion_send_file_upload"))
+OVERWRITES = frozenset(("notion_cancel_session", "notion_move_page", "notion_update_page_markdown", "notion_send_file_upload"))
 PAGING_PARAMS = (("page_size", "start_cursor"),)
 WRITE_KWARGS = {"write": True}
 READ_POST_KWARGS = {"read_only": True}
@@ -81,30 +84,36 @@ def describe(op) -> str:
 
 
 # ---- paging -------------------------------------------------------------------------------------------------------
-MAX_ITEMS = 50
 MAX_TEXT = 20000
 
 
 def shape(op, kw, data) -> str | None:
     """Keep next_cursor usable: never drop records inside a page; say how to get a smaller page instead."""
-    from .generated import MAX_CHARS, render  # late: generated imports this module
+    from .generated import MAX_CHARS, MAX_ITEMS as G_MAX_ITEMS, render  # late: generated imports this module
 
     if not isinstance(data, dict):
         return None
     md = data.get("markdown")
-    if op["name"] == "notion_retrieve_page_markdown" and isinstance(md, str) and len(md) > MAX_TEXT:
-        out = {**data, "markdown": md[:MAX_TEXT], "truncated": True,
-               "note": f"Only the first {MAX_TEXT} of {len(md)} characters are shown; read the rest with notion_get_block_children (start_cursor)."}
+    if op["name"] == "notion_retrieve_page_markdown" and isinstance(md, str):
+        out = {**data}
+        if len(md) > MAX_TEXT:
+            out.update(markdown=md[:MAX_TEXT], truncated=True,
+                       note=f"Only the first {MAX_TEXT} of {len(md)} characters are shown; read the rest with notion_get_block_children (start_cursor).")
         return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
     rows = data.get("results")
     if not isinstance(rows, list):
         return None
-    n = min(len(rows), MAX_ITEMS)
-    while n > 1 and len(render({**data, "results": rows[:n]})) > MAX_CHARS - 800:
+    n = min(len(rows), G_MAX_ITEMS)
+    while n > 0 and len(render({**data, "results": rows[:n]})) > MAX_CHARS - 800:
         n -= 1
     if n == len(rows):
         return None
     out = {**data, "results": rows[:n]}
+    if n == 0:
+        out["_truncated"] = ("The first record alone is larger than the size limit, so none is shown; next_cursor skips this page. "
+                             "Read that record with its own tool (e.g. notion_retrieve_a_block or notion_retrieve_a_page_property) "
+                             "and repeat the call with page_size=1.")
+        return render(out)
     out["_truncated"] = (f"Showing {n} of {len(rows)} records of this page; the other {len(rows) - n} are NOT shown and next_cursor skips them. "
                          f"Repeat the call with page_size={n} or less (same start_cursor) and follow next_cursor to read every record.")
     return render(out)

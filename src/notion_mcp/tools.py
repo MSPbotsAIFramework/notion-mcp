@@ -24,7 +24,7 @@ from pydantic import Field
 
 from . import shapes
 from ._json import dump_json_capped, error_envelope
-from .api_client import NotionClient, NotionError
+from .api_client import UNKNOWN_OUTCOME, NotionClient, NotionError
 from .config import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 
 logger = logging.getLogger("notion_mcp.tools")
@@ -75,6 +75,7 @@ async def run_tool(
     name: str,
     client_factory: ClientFactory,
     action: Callable[[NotionClient], Awaitable[Any]],
+    write: bool = False,
 ) -> str:
     """Resolve the caller's client, run ``action``, and always return a string.
 
@@ -95,6 +96,8 @@ async def run_tool(
         return error_envelope("invalid_argument", str(e), False)
     except Exception as e:  # noqa: BLE001 - tools must never raise
         logger.warning("tool=%s outcome=unexpected error=%s ms=%d", name, type(e).__name__, _ms(started))
+        if write:  # the change may already have been sent
+            return error_envelope("upstream_error", UNKNOWN_OUTCOME, False)
         return error_envelope("upstream_error", f"Unexpected error: {type(e).__name__}", True)
     logger.info("tool=%s outcome=ok ms=%d", name, _ms(started))
     return result if isinstance(result, str) else dump_json_capped(result)
@@ -157,7 +160,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
             created = await client.create_page(body)
             return {"id": created.get("id"), "url": created.get("url")}
 
-        return await run_tool("notion_create_page", client_factory, action)
+        return await run_tool("notion_create_page", client_factory, action, write=True)
 
     @mcp.tool(meta={"category": "page", "tags": ["notion"]}, annotations=WRITES_IDEMPOTENT)
     async def notion_update_page(
@@ -187,7 +190,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
                 raise ValueError("Nothing to update: pass properties and/or archived.")
             return shapes.collapse_page(await client.update_page(page_id, body))
 
-        return await run_tool("notion_update_page", client_factory, action)
+        return await run_tool("notion_update_page", client_factory, action, write=True)
 
     @mcp.tool(meta={"category": "database", "tags": ["notion"]}, annotations=READ_ONLY)
     async def notion_get_database(database_id: DatabaseId) -> str:
@@ -255,7 +258,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
             created = await client.append_block_children(block_id, {"children": built})
             return {"created": [shapes.collapse_block(b) for b in created.get("results", [])]}
 
-        return await run_tool("notion_append_block_children", client_factory, action)
+        return await run_tool("notion_append_block_children", client_factory, action, write=True)
 
     @mcp.tool(meta={"category": "users", "tags": ["notion"]}, annotations=READ_ONLY)
     async def notion_list_users(cursor: Cursor = None, limit: Limit = None) -> str:

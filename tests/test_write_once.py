@@ -158,9 +158,9 @@ async def test_oauth_token_is_secret_tool_with_basic_auth_and_unfiltered():
 
 
 async def test_oauth_errors_do_not_echo_the_client_secret():
-    app = _tool("x", lambda r: httpx.Response(401, json={"code": "unauthorized", "message": "API token is invalid."}))
-    out = await _call(app, "notion_introspect_token", {"client_id": "cid", "client_secret": "TOPSECRET", "body": {"token": "t"}})
-    assert "TOPSECRET" not in out and "unauthorized" in out
+    app = _tool("x", lambda r: httpx.Response(401, json={"code": "unauthorized", "message": "bad TOPSECRET and tok_value_9"}))
+    out = await _call(app, "notion_introspect_token", {"client_id": "cid", "client_secret": "TOPSECRET", "body": {"token": "tok_value_9"}})
+    assert "TOPSECRET" not in out and "tok_value_9" not in out and "unauthorized" in out
 
 
 async def test_file_send_is_multipart():
@@ -174,3 +174,49 @@ async def test_file_send_is_multipart():
     app = _tool("x", handler)
     await _call(app, "notion_send_file_upload", {"file_upload_id": "f", "body": {"file": {"filename": "a.txt", "content_type": "text/plain", "content_base64": "aGk="}}})
     assert seen["ct"].startswith("multipart/form-data") and b"hi" in seen["body"]
+
+
+async def test_long_text_is_not_cut_at_600_and_markdown_is_whole():
+    md = "m" * 5000
+    app = _tool("x", lambda r: httpx.Response(200, json={"markdown": md}))
+    assert json.loads(await _call(app, "notion_retrieve_page_markdown", {"page_id": "p"}))["markdown"] == md
+    long = "t" * 100
+    app = _tool("x", lambda r: httpx.Response(200, json={"results": [{"rich_text": [{"c": long}] * 80}], "has_more": False}))
+    out = json.loads(await _call(app, "notion_get_block_children", {"block_id": "b"}))
+    assert len(out["results"][0]["rich_text"]) == 80
+
+
+async def test_single_oversized_record_keeps_next_cursor_and_says_so():
+    rows = [{"id": str(i), **{f"k{j}": "x" * 3000 for j in range(12)}} for i in range(3)]
+    app = _tool("x", lambda r: httpx.Response(200, json={"results": rows, "has_more": True, "next_cursor": "C2"}))
+    out = json.loads(await _call(app, "notion_get_block_children", {"block_id": "b"}))
+    assert out["next_cursor"] == "C2" and not out.get("results") and "page_size=1" in out["_truncated"]
+
+
+async def test_old_write_post_send_failure_is_unknown(monkeypatch):
+    nc = _nc(lambda r: httpx.Response(200, json=[1]))
+    app = FastMCP("t")
+    old_tools.register(app, lambda: nc)
+    text = "".join(getattr(c, "text", "") for c in (lambda r: r[0] if isinstance(r, tuple) else r)(
+        await app.call_tool("notion_create_page", {"parent_page_id": "p", "properties": {"title": "t"}})))
+    err = json.loads(text)["error"]
+    assert err["retryable"] is False and "may already have been carried out" in err["message"]
+
+
+async def test_write_is_not_resent_on_529_but_is_on_429():
+    for status, n in ((529, 1), (429, 4)):
+        calls = []
+
+        def handler(request):
+            calls.append(1)
+            return httpx.Response(status, json={"message": "x"})
+
+        with pytest.raises(NotionError):
+            await GeneratedClient(_nc(handler)).request("POST", "/v1/pages", json_body={}, write=True)
+        assert len(calls) == n, status
+
+
+async def test_token_fields_are_withheld_everywhere_but_the_secret_tool():
+    app = _tool("x", lambda r: httpx.Response(200, json={"active": True, "access_token": "AT", "token": "T", "scope": "s"}))
+    out = await _call(app, "notion_introspect_token", {"client_id": "c", "client_secret": "s", "body": {"token": "t"}})
+    assert "AT" not in out and '"T"' not in out and "active" in out
