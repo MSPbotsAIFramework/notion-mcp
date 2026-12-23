@@ -135,7 +135,9 @@ def create_mcp_server(settings: Settings | None = None, check_grant=None) -> Fas
         client = client_factory()
         return None if client is None else GeneratedClient(client)
 
-    generated.register(mcp, generated_factory, check_grant=check_grant)
+    from .generated_tools import generated_notes
+
+    generated.register(mcp, generated_factory, check_grant=check_grant, guard=generated_notes.oauth_guard, shape=generated_notes.shape)
 
     return mcp
 

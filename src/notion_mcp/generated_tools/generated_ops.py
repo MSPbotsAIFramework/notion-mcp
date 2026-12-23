@@ -1304,3 +1304,41 @@ OPS = [{'name': 'notion_get_self',
   'params': [],
   'body': {'kind': 'json', 'req': True, 'desc': 'JSON object with fields: token* (* = required)', 'ct': 'application/json'},
   'oid': 'introspect-token'}]
+
+
+# ---- additions: OAuth token exchange (secret in plain text), file part upload, Basic-auth OAuth calls ----
+_CLIENT_PARAMS = [
+    {'py': 'client_id', 'wire': 'client_id', 'loc': 'header', 'req': True, 'type': 'string', 'item': None, 'enum': None,
+     'csv': False, 'desc': 'OAuth client id of the public or internal integration (sent as HTTP Basic user)', 'local': True},
+    {'py': 'client_secret', 'wire': 'client_secret', 'loc': 'header', 'req': True, 'type': 'string', 'item': None, 'enum': None,
+     'csv': False, 'desc': 'OAuth client secret of the integration (sent as HTTP Basic password, never returned or logged)', 'local': True},
+]
+for _op in OPS:
+    if _op['name'] in ('notion_revoke_token', 'notion_introspect_token'):
+        _op['params'] = list(_CLIENT_PARAMS)
+        _op['g'] = True  # needs the guard hook (oauth_guard) before it is registered
+
+OPS += [
+    {'name': 'notion_oauth_token',
+     'method': 'POST',
+     'path': '/v1/oauth/token',
+     'cls': 'high_risk',
+     'summary': ('Exchange an OAuth authorization code or a refresh token for an access token. '
+                 'Issuing a new token from a refresh token invalidates the old refresh token'),
+     'params': list(_CLIENT_PARAMS),
+     'body': {'kind': 'json', 'req': True, 'ct': 'application/json',
+              'desc': 'JSON object with fields: grant_type* ("authorization_code" or "refresh_token"), code, redirect_uri, refresh_token (* = required)'},
+     'g': True,
+     'oid': 'token'},
+    {'name': 'notion_send_file_upload',
+     'method': 'POST',
+     'path': '/v1/file_uploads/{file_upload_id}/send',
+     'cls': 'write',
+     'summary': 'Send the content of a file (or one part of a multi-part upload) to a file upload',
+     'params': [{'py': 'file_upload_id', 'wire': 'file_upload_id', 'loc': 'path', 'req': True, 'type': 'string', 'item': None,
+                 'enum': None, 'csv': False, 'desc': 'Id of the file upload created with notion_create_file'}],
+     'body': {'kind': 'multipart', 'req': True, 'ct': 'multipart/form-data',
+              'desc': ('JSON object with fields: file* = {"filename": str, "content_type": str, "content_base64": str} (* = required); '
+                       'part_number (string, only for multi-part uploads)')},
+     'oid': 'send-file-upload'},
+]

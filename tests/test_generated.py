@@ -17,6 +17,7 @@ except ImportError:  # standalone fastmcp>=2 (async registry accessors)
 
 from notion_mcp.generated_tools import generated as G
 from notion_mcp.generated_tools.generated_ops import OPS
+from notion_mcp.generated_tools.generated_notes import oauth_guard
 from notion_mcp.api_client import GeneratedClient, NotionClient, NotionCredentials
 
 class _Calls(list):
@@ -111,6 +112,8 @@ def _val(p):
 
 def _body(op):
     k = op["body"]["kind"]
+    if k == "multipart":
+        return {"file": {"filename": "a.txt", "content_type": "text/plain", "content_base64": "aGk="}, "k": "v"}
     return "<x/>" if k == "text" else {"k": "v"}
 
 
@@ -118,14 +121,12 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
 _GRANT = {"fn": lambda n: True}
 _APP = FastMCP("t")
-G.register(_APP, FACTORY, check_grant=lambda n: _GRANT["fn"](n), served=("read", "restricted_read", "write", "high_risk"))
+G.register(_APP, FACTORY, check_grant=lambda n: _GRANT["fn"](n), served=("read", "restricted_read", "write", "high_risk"), guard=oauth_guard)
 
 
 def _app(grant=lambda n: True):
@@ -168,12 +169,15 @@ async def test_tool(name):
     app = _app()
     with respx.mock(assert_all_called=True) as mock:
         route = mock.route(method=op["method"], path=_expected_path(op)).mock(
-            return_value=httpx.Response(200, json={"a": [1], "b": None, "c": "", "d": {}}))
+            return_value=httpx.Response(200, json={"id": "x1", "a": [1], "b": None, "c": "", "d": {}}))
         out = _text(await app.call_tool(name, _args(op)))
         req = route.calls.last.request
     assert req.method == op["method"]
     assert req.url.path == _expected_path(op)
     for p in op["params"]:
+        if p.get("local"):
+            assert p["wire"] not in req.url.params and p["wire"] not in req.headers, p["wire"]
+            continue
         if p["loc"] == "header":
             assert req.headers[p["wire"]] == str(_val(p)), p["wire"]
             continue
@@ -199,14 +203,14 @@ async def test_tool(name):
         if op["body"]["kind"] == "json":
             assert json.loads(req.content) == b
         elif op["body"]["kind"] == "multipart":
-            assert b"multipart/form-data" in req.headers["content-type"].encode() and b'name="k"' in req.content
+            assert b"multipart/form-data" in req.headers["content-type"].encode() and b'name="k"' in req.content and b'name="file"' in req.content and b"hi" in req.content
         elif op["body"]["kind"] == "form":
             assert dict(httpx.QueryParams(req.content.decode())) == {"k": "v"}
         else:
             assert req.content == b.encode()
     else:
         assert not req.content
-    assert json.loads(out) == {"a": [1]}  # nulls / empty values trimmed
+    assert json.loads(out) == {"id": "x1", "a": [1]}  # nulls / empty values trimmed
 
 
 @pytest.mark.asyncio
@@ -225,11 +229,7 @@ async def test_gating_and_meta(name):
     with respx.mock(assert_all_called=False) as mock:
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
-        app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
+        assert "confirm" not in tool.parameters["properties"]
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
@@ -247,7 +247,11 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
+        if op["cls"] in ("write", "high_risk"):
+            assert data["error"]["retryable"] is (status == 429)
+            assert ("may already have been carried out" in data["error"]["message"]) is (status == 500)
+        else:
+            assert data["error"]["retryable"] is (status != 404)
 
 
 @pytest.mark.asyncio
@@ -269,6 +273,7 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
         data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
         assert data["error"]["code"] == "upstream_error"
         assert data["error"]["retryable"] is (not write)
+        assert ("may already have been carried out" in data["error"]["message"]) is write
     assert seen == {True, False}
 
 

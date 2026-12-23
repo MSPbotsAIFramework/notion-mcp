@@ -25,7 +25,8 @@ ENTRY_RUN = entry.main
 
 OPEN = {explicit.HEADER: "1"}
 READS = [op for op in OPS if op["cls"] == "read"]
-NOT_SERVED = [op for op in OPS if op["cls"] in ("write", "high_risk", "restricted_read")]
+ALL = list(OPS)
+NOT_SERVED = []
 
 
 def _val(p):
@@ -40,8 +41,11 @@ def _args(op, confirm=False):
     a = {p["py"]: _val(p) for p in op["params"] if p.get("req")}
     if op.get("body") and op["body"].get("req"):
         a["body"] = "<x/>" if op["body"]["kind"] == "text" else {"k": "v"}
-    if confirm:
-        a["confirm"] = True
+    if op["body"] and op["body"]["kind"] == "multipart":
+        a["body"] = {"file": {"filename": "a", "content_type": "text/plain", "content_base64": "aGk="}}
+    for p in op["params"]:
+        if p.get("local"):
+            a[p["py"]] = "v1"
     return a
 
 
@@ -105,18 +109,18 @@ def test_the_list_without_the_header_is_what_it_was_before(rpc):
     assert not rpc.sent
 
 
-def test_the_header_adds_only_the_read_tools_and_marks_them(rpc):
+def test_the_header_adds_every_new_tool_and_marks_them(rpc):
     before = tools(rpc("tools/list"))
     after = tools(rpc("tools/list", headers=OPEN))
     new = set(after) - set(before)
-    assert new == {op["name"] for op in READS}
+    assert new == {op["name"] for op in ALL}
     assert all(after[n]["_meta"][explicit.MARK] is True for n in new)
     assert {n: after[n] for n in before} == before  # tools in use are listed exactly as before
     assert tools(rpc("tools/list")) == before  # nothing sticks between requests
 
 
 def test_a_new_tool_is_refused_without_the_header_and_nothing_reaches_the_vendor(rpc):
-    for op in READS[:5] + [op for op in NOT_SERVED[:5]]:
+    for op in ALL:
         res = rpc("tools/call", {"name": op["name"], "arguments": _args(op)})
         assert res["isError"] and "Unknown tool" in res["content"][0]["text"]
     assert not rpc.sent
@@ -129,13 +133,14 @@ def test_a_new_tool_runs_with_the_header(rpc):
     assert rpc.sent and rpc.sent[-1].method == op["method"]  # the vendor request was made (after a login call, where the vendor has one)
 
 
-def test_the_header_does_not_open_writes_high_risk_or_restricted_reads(rpc):
+def test_every_class_needs_the_header_and_none_asks_for_confirm(rpc):
     listed = tools(rpc("tools/list", headers=OPEN))
-    assert not ({op["name"] for op in NOT_SERVED} & set(listed))
-    for op in NOT_SERVED:
-        res = rpc("tools/call", {"name": op["name"], "arguments": _args(op, confirm=True)}, OPEN)
-        assert res["isError"], op["name"]
-    assert not rpc.sent
+    assert {c: sum(1 for o in ALL if o["cls"] == c) > 0 for c in ("read", "restricted_read", "write", "high_risk")} == dict.fromkeys(("read", "restricted_read", "write", "high_risk"), True)
+    for op in ALL:
+        assert "confirm" not in listed[op["name"]]["inputSchema"]["properties"]
+        assert listed[op["name"]]["_meta"][explicit.MARK] is True
+        assert "[not yet tested with a live account]" in listed[op["name"]]["description"]
+    assert tools(rpc("tools/list")).keys().isdisjoint(op["name"] for op in ALL)
 
 
 def test_the_production_entry_passes_the_gate(monkeypatch):
