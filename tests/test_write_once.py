@@ -226,3 +226,15 @@ async def test_columns_named_token_or_secret_are_kept():
     app = _tool("x", lambda r: httpx.Response(200, json={"properties": {"Token": {"id": "a"}, "secret": {"id": "b"}}}))
     out = json.loads(await _call(app, "notion_retrieve_a_page", {"page_id": "p"}))
     assert set(out["properties"]) == {"Token", "secret"}
+
+
+async def test_non_json_200_read_is_unchanged_and_write_is_unknown():
+    def handler(request):
+        return httpx.Response(200, text="<html>ok</html>", headers={"content-type": "text/html"})
+
+    nc = _nc(handler)
+    assert await nc.get_page("p") == {"raw_response": "<html>ok</html>"}
+    with pytest.raises(NotionError) as ei:
+        await nc.update_page("p", {})
+    err = json.loads(ei.value.to_envelope())["error"]
+    assert err["retryable"] is False and "may already have been carried out" in err["message"]
