@@ -333,7 +333,8 @@ class GeneratedClient:
             from .generated_tools.generated_notes import basic_header
             hdrs.update(basic_header(args))
         files = form = None
-        secrets = [str(v) for v in (args or {}).values() if isinstance(v, str) and v]
+        secrets = [hdrs["Authorization"].split(" ", 1)[-1]] if "Authorization" in hdrs and path.startswith("/v1/oauth/") else []
+        secrets += [str(v) for v in (args or {}).values() if isinstance(v, str) and v]
         for key in ("token", "refresh_token", "code", "client_secret"):
             for src in (json_body, (args or {}).get("body")):
                 if isinstance(src, dict) and isinstance(src.get(key), str) and src[key]:

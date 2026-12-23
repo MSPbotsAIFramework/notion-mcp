@@ -528,7 +528,7 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, 
             continue  # guarded ops are never exposed without their guardrail hook (fail closed)
         gated = True
         meta = {"category": "generated", "tags": ["generated", op["cls"]], "requiresExplicitGrant": gated}
-        note = {"read": "", "restricted_read": " [sensitive data: may return personal, account or security-related details; secrets are withheld]",
+        note = {"read": "", "restricted_read": " [sensitive data: may return personal, account or security-related details; OAuth token fields are withheld]",
                 "write": " [write: changes data]",
                 "high_risk": " [high risk: may delete or irreversibly change data]"}[op["cls"]]
         if op["name"] in SECRET_TOOLS:

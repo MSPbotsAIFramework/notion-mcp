@@ -217,6 +217,12 @@ async def test_write_is_not_resent_on_529_but_is_on_429():
 
 
 async def test_token_fields_are_withheld_everywhere_but_the_secret_tool():
-    app = _tool("x", lambda r: httpx.Response(200, json={"active": True, "access_token": "AT", "token": "T", "scope": "s"}))
+    app = _tool("x", lambda r: httpx.Response(200, json={"active": True, "access_token": "AT", "scope": "s"}))
     out = await _call(app, "notion_introspect_token", {"client_id": "c", "client_secret": "s", "body": {"token": "t"}})
-    assert "AT" not in out and '"T"' not in out and "active" in out
+    assert "AT" not in out and "active" in out
+
+
+async def test_columns_named_token_or_secret_are_kept():
+    app = _tool("x", lambda r: httpx.Response(200, json={"properties": {"Token": {"id": "a"}, "secret": {"id": "b"}}}))
+    out = json.loads(await _call(app, "notion_retrieve_a_page", {"page_id": "p"}))
+    assert set(out["properties"]) == {"Token", "secret"}

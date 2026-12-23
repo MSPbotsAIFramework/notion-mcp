@@ -7,7 +7,7 @@ from typing import Any
 UNTESTED = True
 MAX_ITEMS = 100
 MAX_STR = 4000
-DROP_FIELDS = ("access_token", "refresh_token", "client_secret", "token", "secret")
+DROP_FIELDS = ("access_token", "refresh_token", "client_secret")
 SECRET_TOOLS = frozenset(("notion_oauth_token",))
 ACK_ID = frozenset((
     "notion_post_page", "notion_create_database", "notion_create_data_source", "notion_create_a_comment",
